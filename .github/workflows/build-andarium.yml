@@ -1,0 +1,7 @@
+name: Build Andarium IPA
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
