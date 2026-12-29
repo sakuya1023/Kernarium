@@ -1,7 +1,121 @@
-name: Build Andarium IPA
-on: [workflow_dispatch]
+name: Build Kernarium Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '取得する imxieyi/Kernarium のリリースタグ（空欄なら最新）'
+        required: false
+        default: ''
+
 jobs:
-  build:
+  build-kernarium:
     runs-on: macos-26
+    timeout-minutes: 120
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Free up disk space on runner
+        run: |
+          sudo rm -rf /Applications/Android\ Studio.app /Applications/Visual\ Studio.app /Users/runner/.rustup /Users/runner/.cargo
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install cmake ninja python@3.12
+
+      - name: Download and stage prebuilt artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          mkdir -p .build/tmp_dl .build/kernel .build/android .build/rootfs .build/dependencies
+
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" -R imxieyi/Kernarium -p "*.tar.gz" -D .build/tmp_dl
+          else
+            gh release download -R imxieyi/Kernarium -p "*.tar.gz" -D .build/tmp_dl
+          fi
+
+          # 各アーカイブを展開し、中身を正規の .build/* パスへ振り分け
+          python3 - << 'EOF'
+          import glob, os, shutil, tarfile
+
+          os.makedirs(".build/tmp_extract", exist_ok=True)
+          for idx, archive in enumerate(sorted(glob.glob(".build/tmp_dl/*.tar.gz"))):
+              dest = f".build/tmp_extract/pkg_{idx}"
+              os.makedirs(dest, exist_ok=True)
+              print(f"Extracting {archive} -> {dest}")
+              with tarfile.open(archive, "r:gz") as tf:
+                  tf.extractall(dest)
+
+              # トップレベルが単一ディレクトリならその中を見る
+              entries = [e for e in os.listdir(dest) if not e.startswith(".")]
+              root = os.path.join(dest, entries[0]) if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])) else dest
+
+              name = os.path.basename(archive).lower()
+              if "kernel" in name:
+                  target = ".build/kernel"
+              elif "android" in name or "lineage" in name:
+                  target = ".build/android"
+              elif "rootfs" in name or "boot" in name:
+                  target = ".build/rootfs"
+              elif "dep" in name or "gpu" in name or "kosmic" in name:
+                  target = ".build/dependencies"
+              else:
+                  target = ".build/kernel"
+
+              print(f"Copying {root} -> {target}")
+              shutil.copytree(root, target, dirs_exist_ok=True)
+          EOF
+
+          rm -rf .build/tmp_dl .build/tmp_extract
+          find .build -maxdepth 3
+
+      - name: Package iOS device runtime frameworks
+        run: |
+          chmod +x Kernarium/scripts/package-ios-frameworks.sh
+          Kernarium/scripts/package-ios-frameworks.sh --sdk device
+
+      - name: Build Kernarium unsigned .app
+        run: |
+          PROJECT_PATH=$(find Kernarium -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          echo "Using project: $PROJECT_PATH"
+
+          xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme Kernarium \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath .build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH=$(find .build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "Kernarium.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Kernarium.app not found"
+            exit 1
+          fi
+
+          mkdir -p .build/ipa/Payload
+          cp -R "$APP_PATH" .build/ipa/Payload/
+          cd .build/ipa
+          zip -qry ../../Kernarium-unsigned.ipa Payload
+
+      - name: Upload Kernarium-unsigned.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernarium-unsigned
+          path: Kernarium-unsigned.ipa
+          retention-days: 7
+
