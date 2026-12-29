@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-kernarium:
-    runs-on: macos-26
+    runs-on:  macos-latest
     timeout-minutes: 180
 
     steps:
